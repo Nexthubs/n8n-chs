@@ -1,3 +1,13 @@
 *.sh text eol=lf
 *.patch text eol=lf
 docs/generated/**/* linguist-generated
+
+# Patch context lines can contain a single space.
+docker/images/node-pc/patches/0001-v8-normalize-one-byte-ast-strings.patch whitespace=-blank-at-eol
+
+# Rendered snapshots retain whitespace from the HTML serializer.
+packages/frontend/editor-ui/src/app/components/__snapshots__/WhatsNewModal.test.ts.snap whitespace=-blank-at-eol
+packages/frontend/editor-ui/src/features/ai/instanceAi/__tests__/__snapshots__/ArtifactCard.test.ts.snap whitespace=-blank-at-eol
+
+# Patch context lines can start with a space followed by a tab.
+patches/reka-ui@2.5.0.patch whitespace=-blank-at-eol,-space-before-tab

@@ -17,6 +17,7 @@ import {
 } from 'n8n-core';
 import type {
 	ExecutionError,
+	IDataObject,
 	IExecuteResponsePromiseData,
 	INode,
 	INodeExecutionData,
@@ -29,7 +30,8 @@ import type {
 	WorkflowActivateMode,
 	WorkflowExecuteMode,
 } from 'n8n-workflow';
-import { Workflow, UnexpectedError, createRunExecutionData } from 'n8n-workflow';
+import { Workflow, createRunExecutionData } from 'n8n-workflow';
+import { UnexpectedError } from '@n8n/errors';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { ActiveExecutions } from '@/active-executions';
@@ -66,6 +68,8 @@ export type TriggerFailureHandler = (opts: {
 	workflowData: IWorkflowDb;
 	mode: WorkflowExecuteMode;
 	activation: WorkflowActivateMode;
+	/** Whether the registration whose trigger failed is still the current one of the node. */
+	isCurrentRegistration: () => boolean;
 }) => void;
 
 /** A poll run by a claimed occurrence: the fence of its writes, and the timeout of the occurrence. */
@@ -206,7 +210,14 @@ export class TriggerExecutionContextFactory {
 		// attempt collected, never a concurrent attempt's.
 		scheduleCollectionSession: ScheduleTriggerCollectionSession,
 	): IGetExecuteTriggerFunctions {
-		return (workflow: Workflow, node: INode) => {
+		return (
+			workflow: Workflow,
+			node: INode,
+			_additionalData,
+			_mode,
+			_activation,
+			isCurrentRegistration = () => true,
+		) => {
 			const emit = (
 				data: INodeExecutionData[][],
 				responsePromise?: IDeferredPromise<IExecuteResponsePromiseData>,
@@ -279,7 +290,7 @@ export class TriggerExecutionContextFactory {
 			};
 
 			const emitError = (error: Error): void => {
-				onTriggerFailure({ error, node, workflowData, mode, activation });
+				onTriggerFailure({ error, node, workflowData, mode, activation, isCurrentRegistration });
 			};
 
 			const saveFailedExecution = (error: ExecutionError) => {
@@ -344,21 +355,29 @@ export class TriggerExecutionContextFactory {
 			// than in a variable per node: only the poll that staged it can commit it, and
 			// two overlapping polls of the same node never share a slot. An unmigrated
 			// node gets no snapshot: it reads and writes the real static-data bucket
-			// directly.
+			// directly, captured when the poll starts. A publication can replace the bucket
+			// while the poll runs, and a superseded poll must not change the new one.
 			const stagedCursorStore = new AsyncLocalStorage<
-				{ migrated: true; snapshot: PollCursor; seed: PollCursor } | { migrated: false }
+				| { migrated: true; snapshot: PollCursor; seed: PollCursor; bounded: boolean }
+				| { migrated: false; nodeStaticData: IDataObject }
 			>();
 
 			const __runPoll = async <T>(poll: () => Promise<T>): Promise<T> => {
+				const nodeStaticData = workflow.getStaticData('node', node);
 				const resolved = await this.pollCursorService.resolveCursor(
 					workflowData.id,
 					node.id,
-					workflow.getStaticData('node', node),
+					nodeStaticData,
 					prefetchedCursor,
 				);
 				const store = resolved.migrated
-					? { migrated: true as const, snapshot: cloneDeep(resolved.cursor), seed: resolved.cursor }
-					: { migrated: false as const };
+					? {
+							migrated: true as const,
+							snapshot: cloneDeep(resolved.cursor),
+							seed: resolved.cursor,
+							bounded: false,
+						}
+					: { migrated: false as const, nodeStaticData };
 				return await stagedCursorStore.run(store, poll);
 			};
 
@@ -385,6 +404,8 @@ export class TriggerExecutionContextFactory {
 				this.logger.debug(`Received event to trigger execution for workflow "${workflow.name}"`);
 
 				const cursor = takeStagedCursor();
+				const staged = stagedCursorStore.getStore();
+				const pollIsBounded = staged?.migrated === true && staged.bounded;
 
 				// A migrated node's cursor lives in `poller_state`, not static data, so
 				// saving here can't race the cursor commit; this persists global static
@@ -437,6 +458,7 @@ export class TriggerExecutionContextFactory {
 								responsePromise,
 								fence,
 								awaitedByTrigger(responsePromise, donePromise),
+								pollIsBounded,
 							);
 				});
 
@@ -481,7 +503,12 @@ export class TriggerExecutionContextFactory {
 						{ extra: { workflowId: workflowData.id, nodeId: node.id, nodeName: node.name } },
 					);
 				}
-				return staged.migrated ? staged.snapshot : workflow.getStaticData('node', node);
+				return staged.migrated ? staged.snapshot : staged.nodeStaticData;
+			};
+
+			const declareBoundedPoll = () => {
+				const staged = stagedCursorStore.getStore();
+				if (staged?.migrated) staged.bounded = true;
 			};
 
 			return new PollContext(
@@ -498,6 +525,7 @@ export class TriggerExecutionContextFactory {
 				// Only a leased (durable) poll is bounded by the timeout; a
 				// legacy in-memory poll keeps PollContext's generous default.
 				fence ? pollBudgetMs : undefined,
+				declareBoundedPoll,
 			);
 		};
 	}
@@ -589,6 +617,7 @@ export class TriggerExecutionContextFactory {
 					runData: {},
 				},
 			}),
+			// oxlint-disable-next-line typescript/no-deprecated -- Keep the legacy execution field for existing consumers.
 			finished: false,
 			mode,
 			startedAt: new Date(),

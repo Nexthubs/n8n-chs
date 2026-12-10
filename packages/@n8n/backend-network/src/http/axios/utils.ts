@@ -1,5 +1,7 @@
 import { Logger } from '@n8n/backend-common';
 import { Container } from '@n8n/di';
+import { UserError } from '@n8n/errors';
+import { isRecord } from '@n8n/utils/is-record';
 import type { AxiosRequestConfig, AxiosResponse } from 'axios';
 import axios from 'axios';
 import crypto from 'crypto';
@@ -12,6 +14,7 @@ import {
 	type IgnoreStatusErrorConfig,
 } from 'n8n-workflow';
 import net from 'node:net';
+import { Readable } from 'node:stream';
 
 import { hasProxyEnvironmentVariables } from '../../proxy/proxy-resolution';
 import type { SsrfBridge } from '../../ssrf';
@@ -30,6 +33,16 @@ export function throwIfDomainNotAllowed(
 			? configOrUrl
 			: (buildTargetUrl(configOrUrl.url, configOrUrl.baseURL) ?? configOrUrl.url ?? '');
 	assertUrlAllowed({ url, allowedDomains });
+}
+
+export function throwIfProxyNotAllowed(
+	proxyConfig: IHttpRequestOptions['proxy'] | string | undefined,
+	allowedDomains?: string,
+): void {
+	const proxyUrl = getUrlFromProxyConfig(proxyConfig);
+	if (!isSupportedProxyUrl(proxyUrl)) return;
+
+	assertUrlAllowed({ url: proxyUrl, allowedDomains });
 }
 
 /** Attempts to parse a string as a URL. Returns the parsed `URL` or `null` on failure. */
@@ -182,15 +195,14 @@ export const getBeforeRedirectFn =
 			: httpAgent;
 		redirectedRequest.agents = { http: httpAgent, https: httpsAgent };
 
-		const originalUrl = axiosConfig.baseURL
-			? new URL(axiosConfig.url ?? '', axiosConfig.baseURL)
-			: new URL(axiosConfig.url ?? '');
-		const originalOrigin = originalUrl.origin;
+		// An original target that cannot be resolved counts as cross-origin.
+		const originalHref = buildTargetUrl(axiosConfig.url, axiosConfig.baseURL);
+		const originalOrigin = originalHref ? new URL(originalHref).origin : undefined;
 		const targetOrigin = new URL(targetUrl).origin;
 		// Copy auth headers
 		if (
 			originalOrigin === targetOrigin ||
-			isSameHostHttpsUpgrade(originalUrl.href, targetUrl) ||
+			(originalHref !== undefined && isSameHostHttpsUpgrade(originalHref, targetUrl)) ||
 			sendCredentialsOnCrossOriginRedirect
 		) {
 			if (axiosConfig.headers?.Authorization) {
@@ -265,6 +277,30 @@ const pushFormDataValue = (form: FormData, key: string, value: any) => {
 	}
 };
 /* eslint-enable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access */
+
+const streamOfFormDataValue = (value: unknown) => {
+	if (value instanceof Readable) return value;
+	if (isRecord(value) && 'options' in value && value.value instanceof Readable) return value.value;
+	return undefined;
+};
+
+/**
+ * Destroys the streams in a request body: a stream, a `FormData`, or form fields that hold
+ * streams. A request that fails leaves an unread file stream open until garbage collection.
+ */
+export const destroyRequestBody = (body: unknown) => {
+	if (body instanceof Readable) {
+		body.destroy();
+	} else if (isFormDataInstance(body)) {
+		// `isFormDataInstance` matches on `getHeaders` and `append` only.
+		if (typeof body.destroy === 'function') body.destroy();
+	} else if (isRecord(body) && !ArrayBuffer.isView(body)) {
+		for (const field of Object.values(body)) {
+			const values: unknown[] = Array.isArray(field) ? field : [field];
+			values.forEach((value) => streamOfFormDataValue(value)?.destroy());
+		}
+	}
+};
 
 /** Converts a plain object into a `FormData` instance, handling arrays and option objects. */
 export const createFormDataObject = (data: Record<string, unknown>) => {
@@ -404,6 +440,9 @@ export function getUrlFromProxyConfig(
 	}
 }
 
+// Same pattern as axios `isAbsoluteURL`.
+const ABSOLUTE_URL_REGEX = /^([a-z][a-z\d+\-.]*:)?\/\//i;
+
 /**
  * Resolves `url` against an optional `baseURL`, returning the absolute href.
  *
@@ -415,10 +454,30 @@ export function buildTargetUrl(url?: string, baseURL?: string): string | undefin
 		if (!url) {
 			return baseURL ? new URL(baseURL).href : undefined;
 		}
-		return baseURL ? new URL(url, baseURL).href : url;
+		// Join and parse the way axios does (`buildFullPath` and the http adapter), so
+		// the checked target is the dispatched one. Axios ignores `baseURL` for an
+		// absolute `url`.
+		if (!baseURL || ABSOLUTE_URL_REGEX.test(url)) return new URL(url).href;
+		// A loop, not `/\/+$/`, which backtracks on long runs of slashes.
+		let end = baseURL.length;
+		while (end > 0 && baseURL.charCodeAt(end - 1) === 47) end--;
+		return new URL(`${baseURL.slice(0, end)}/${url.replace(/^\/+/, '')}`).href;
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * Like `buildTargetUrl`, but throws when `url` or `baseURL` is set and no target
+ * can be resolved from them. Callers use it so that an unresolvable target
+ * stops the request instead of skipping the URL checks.
+ */
+export function resolveTargetUrl(url?: string, baseURL?: string): string | undefined {
+	const target = buildTargetUrl(url, baseURL);
+	if (target === undefined && (url || baseURL)) {
+		throw new UserError('The request target is not a valid URL');
+	}
+	return target;
 }
 
 /** Sets `httpAgent` and `httpsAgent` on an axios config, respecting proxy and SSRF settings. */
@@ -430,7 +489,10 @@ export function setAxiosAgents(
 ): void {
 	if (config.httpAgent || config.httpsAgent) return;
 
-	const targetUrl = buildTargetUrl(config.url, config.baseURL);
+	const targetUrl =
+		ssrf === 'disabled'
+			? buildTargetUrl(config.url, config.baseURL)
+			: resolveTargetUrl(config.url, config.baseURL);
 
 	if (!targetUrl) return;
 
@@ -487,5 +549,5 @@ export function resolveLegacyRequestTarget(requestObject: IRequestOptions): stri
 export function resolveLegacyRequestUrl(requestObject: IRequestOptions): string | undefined {
 	const rawUrl = resolveLegacyRequestTarget(requestObject);
 	const baseURL = requestObject.baseURL?.toString();
-	return buildTargetUrl(rawUrl, baseURL) ?? rawUrl;
+	return resolveTargetUrl(rawUrl, baseURL);
 }

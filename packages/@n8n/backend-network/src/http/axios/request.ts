@@ -13,13 +13,15 @@ import { followSsrfRedirects, shouldFollowRedirectsManually } from './redirect';
 import { applyDefaultOutboundUserAgent } from './user-agent';
 import {
 	buildAgentOptions,
-	buildTargetUrl,
+	resolveTargetUrl,
+	destroyRequestBody,
 	getBeforeRedirectFn,
 	isFormDataInstance,
 	isIgnoreStatusErrorConfig,
 	searchForHeader,
 	setAxiosAgents,
 	throwIfDomainNotAllowed,
+	throwIfProxyNotAllowed,
 	validateProxySsrf,
 	validateUrlSsrf,
 } from './utils';
@@ -196,9 +198,25 @@ export async function httpRequest(
 	ssrfBridge?: SsrfBridge,
 	agents?: NodeAgents,
 ): Promise<IN8nHttpFullResponse | IN8nHttpResponse> {
+	try {
+		return await sendHttpRequest(requestOptions, ssrfBridge, agents);
+	} catch (error) {
+		// The URL, SSRF and domain checks can throw before axios reads the body.
+		destroyRequestBody(requestOptions.body);
+		throw error;
+	}
+}
+
+async function sendHttpRequest(
+	requestOptions: IHttpRequestOptions,
+	ssrfBridge?: SsrfBridge,
+	agents?: NodeAgents,
+): Promise<IN8nHttpFullResponse | IN8nHttpResponse> {
 	removeEmptyBody(requestOptions);
 
-	const url = buildTargetUrl(requestOptions.url, requestOptions.baseURL) ?? requestOptions.url;
+	const url = ssrfBridge
+		? resolveTargetUrl(requestOptions.url, requestOptions.baseURL)
+		: requestOptions.url;
 	await validateUrlSsrf(url, ssrfBridge);
 	await validateProxySsrf(requestOptions.proxy, ssrfBridge);
 
@@ -208,6 +226,7 @@ export async function httpRequest(
 	}
 
 	throwIfDomainNotAllowed(axiosRequest, requestOptions.allowedDomains);
+	throwIfProxyNotAllowed(requestOptions.proxy, requestOptions.allowedDomains);
 
 	const result = shouldFollowRedirectsManually(axiosRequest, requestOptions.proxy, ssrfBridge)
 		? await followSsrfRedirects(axiosRequest, {

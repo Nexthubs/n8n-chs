@@ -1,4 +1,4 @@
-import { SandboxServiceError } from '@n8n/sandbox-client';
+import { type SandboxClient, SandboxServiceError } from '@n8n/sandbox-client';
 import { dirname } from 'node:path/posix';
 
 import { BaseFilesystem, type BaseFilesystemOptions } from './base-filesystem';
@@ -44,10 +44,7 @@ export class N8nSandboxFilesystem extends BaseFilesystem {
 
 	private async withSandbox<T>(
 		abortSignal: AbortSignal | undefined,
-		op: (
-			client: ReturnType<N8nSandboxServiceSandbox['getClient']>,
-			sandboxId: string,
-		) => Promise<T>,
+		op: (client: SandboxClient, sandboxId: string) => Promise<T>,
 	): Promise<T> {
 		await this.ensureReady();
 		return await raceWithAbort(
@@ -75,6 +72,16 @@ export class N8nSandboxFilesystem extends BaseFilesystem {
 				}
 			}
 			await client.writeFile(sandboxId, path, content, options?.overwrite ?? true);
+		});
+	}
+
+	/** Upload many files in one request. The service creates missing parent directories. */
+	async writeFiles(
+		files: Array<{ path: string; content: FileContent }>,
+		options?: AbortableOptions,
+	): Promise<void> {
+		await this.withSandbox(options?.abortSignal, async (client, sandboxId) => {
+			await client.writeFiles(sandboxId, files);
 		});
 	}
 

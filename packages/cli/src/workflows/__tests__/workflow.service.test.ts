@@ -20,8 +20,8 @@ import type {
 	WorkflowPublishedVersionRepository,
 	WorkflowTagMappingRepository,
 } from '@n8n/db';
-import { WorkflowEntity, WorkflowHistory } from '@n8n/db';
-import type { Scope } from '@n8n/permissions';
+import { Person, WorkflowEntity, WorkflowHistory } from '@n8n/db';
+import type { Scope, SecurityContext } from '@n8n/permissions';
 import type { EntityManager } from '@n8n/typeorm';
 import { QueryFailedError } from '@n8n/typeorm';
 import type { IConnections, INode } from 'n8n-workflow';
@@ -43,14 +43,13 @@ import type { SharedWorkflowRepository } from '@n8n/db';
 import type { ExecutionPersistence } from '@/executions/execution-persistence';
 import type { ExternalHooks, WorkflowLifecycleHookActor } from '@/external-hooks';
 import type { RedactionEnforcementService } from '@/modules/redaction/redaction-enforcement.service';
+import type { WorkflowIndexService } from '@/modules/workflow-index/workflow-index.service';
 import type { PolicyCleared } from '@n8n/decorators';
 import { userHasScopes } from '@/permissions.ee/check-access';
 import type { ErrorWorkflowValidationService } from '@/workflows/error-workflow-validation.service';
 import type { PolicyEnforcementService } from '@/policy/policy-enforcement.service';
 import { PolicyViolationError } from '@/policy/policy-violation.error';
 import type { DurableJobProvisioner } from '@/scheduling/durable-job-provisioner';
-import type { PollTriggerJobRegistrar } from '@/scheduling/poll-trigger-node/poll-trigger-job-registrar';
-import type { ScheduleTriggerJobRegistrar } from '@/scheduling/schedule-trigger-node/schedule-trigger-job-registrar';
 import type { WorkflowScheduledJobOwner } from '@/scheduling/workflow-scheduled-job-owner';
 import type { OwnershipService } from '@/services/ownership.service';
 
@@ -71,6 +70,10 @@ import { ALL_RULES_RELAXED, NO_RULES_RELAXED } from './node-group-rules.test-dat
 vi.mock('@/permissions.ee/check-access');
 vi.mock('@/workflow-helpers');
 vi.mock('@/generic-helpers');
+
+const serviceAccountCtx = (): OperationContext => ({
+	security: mock<SecurityContext>({ subIdentityId: 'login-1' }),
+});
 
 describe('WorkflowService', () => {
 	describe('getMany()', () => {
@@ -135,8 +138,6 @@ describe('WorkflowService', () => {
 				mock(), // projectRepository
 				mock(), // redactionEnforcementService
 				mock(), // workflowPublicationNotifier
-				mock(), // scheduleTriggerJobRegistrar
-				mock(), // pollTriggerJobRegistrar
 				mock(), // workflowScheduledJobOwner
 				mock(), // durableJobProvisioner
 				mock(), // workflowPublishedVersionRepository
@@ -149,6 +150,9 @@ describe('WorkflowService', () => {
 				mock(), // errorWorkflowValidationService
 				restrictedNodeTypesProviderMock, // restrictedNodeTypesProvider
 				mock(),
+				mock(), // projectScopeService
+				mock(),
+				mock(), // WorkflowVersionedSettingsService
 			);
 		});
 
@@ -434,10 +438,15 @@ describe('WorkflowService', () => {
 				expect(result).toMatchObject({ workflows: [folder], count: 1 });
 				expect(
 					workflowRepositoryMock.getWorkflowsAndFoldersWithCountWithSharingSubquery,
-				).toHaveBeenCalledWith(expect.anything(), expect.anything(), {
-					...restrictedNodeFilter,
-					workflowIdsIn: null,
-				});
+				).toHaveBeenCalledWith(
+					expect.anything(),
+					expect.anything(),
+					{
+						...restrictedNodeFilter,
+						workflowIdsIn: null,
+					},
+					undefined,
+				);
 			});
 
 			test('limits the list query to the restricted workflow ids', async () => {
@@ -460,6 +469,7 @@ describe('WorkflowService', () => {
 		let workflowService: WorkflowService;
 		let workflowFinderServiceMock: MockProxy<WorkflowFinderService>;
 		let workflowHistoryServiceMock: MockProxy<WorkflowHistoryService>;
+		let workflowTagMappingRepositoryMock: MockProxy<WorkflowTagMappingRepository>;
 		let licenseStateMock: MockProxy<LicenseState>;
 		let redactionEnforcementServiceMock: MockProxy<RedactionEnforcementService>;
 		let externalHooksMock: MockProxy<ExternalHooks>;
@@ -475,6 +485,7 @@ describe('WorkflowService', () => {
 		beforeEach(() => {
 			workflowFinderServiceMock = mock<WorkflowFinderService>();
 			workflowHistoryServiceMock = mock<WorkflowHistoryService>();
+			workflowTagMappingRepositoryMock = mock<WorkflowTagMappingRepository>();
 			workflowRepositoryMock = mock();
 			licenseStateMock = mock<LicenseState>();
 			licenseStateMock.isDataRedactionLicensed.mockReturnValue(true);
@@ -496,7 +507,7 @@ describe('WorkflowService', () => {
 				mock(), // logger
 				mock(), // sharedWorkflowRepository
 				workflowRepositoryMock as never, // workflowRepository
-				mock(), // workflowTagMappingRepository
+				workflowTagMappingRepositoryMock, // workflowTagMappingRepository
 				ownershipServiceMock, // ownershipService
 				mock(), // tagService
 				workflowHistoryServiceMock, // workflowHistoryService
@@ -520,8 +531,6 @@ describe('WorkflowService', () => {
 				mock(), // projectRepository
 				redactionEnforcementServiceMock, // redactionEnforcementService
 				mock(), // workflowPublicationNotifier
-				mock(), // scheduleTriggerJobRegistrar
-				mock(), // pollTriggerJobRegistrar
 				mock(), // workflowScheduledJobOwner
 				mock(), // durableJobProvisioner
 				mock(), // workflowPublishedVersionRepository
@@ -534,6 +543,9 @@ describe('WorkflowService', () => {
 				mock(), // errorWorkflowValidationService
 				mock(), // restrictedNodeTypesProvider
 				mock(),
+				mock(), // projectScopeService
+				mock(),
+				mock(), // WorkflowVersionedSettingsService
 			);
 
 			vi.clearAllMocks();
@@ -603,14 +615,19 @@ describe('WorkflowService', () => {
 				user,
 				Object.assign(new WorkflowEntity(), { nodes: [mock<INode>()] }),
 				original.id,
-				{ source: 'n8n-ai' },
+				{ source: 'n8n-ai', tagIds: ['tag-1'] },
 			);
 
 			const saved = await workflowService.savePreparedUpdate(prepared, ctx);
 
+			expect(workflowTagMappingRepositoryMock.overwriteTaggings).toHaveBeenCalledWith(
+				original.id,
+				['tag-1'],
+				ctx,
+			);
 			expect(workflowHistoryServiceMock.saveVersion).toHaveBeenCalledWith(
 				user,
-				prepared.changes,
+				prepared.workflow,
 				original.id,
 				false,
 				'n8n-ai',
@@ -664,7 +681,7 @@ describe('WorkflowService', () => {
 			).rejects.toBe(error);
 			expect(workflowHistoryServiceMock.saveVersion).toHaveBeenCalledWith(
 				prepared.user,
-				prepared.changes,
+				prepared.workflow,
 				original.id,
 				false,
 				'ui',
@@ -700,7 +717,7 @@ describe('WorkflowService', () => {
 
 			expect(workflowHistoryServiceMock.saveVersion).toHaveBeenCalledWith(
 				prepared.user,
-				prepared.changes,
+				prepared.workflow,
 				original.id,
 				false,
 				'ui',
@@ -729,6 +746,96 @@ describe('WorkflowService', () => {
 				expect.anything(),
 			);
 			expect(eventServiceMock.emit).not.toHaveBeenCalled();
+		});
+
+		describe('login id', () => {
+			test('passes the login id to the workflow-saved event', async () => {
+				const original = setupExistingWorkflow();
+
+				await workflowService.update(
+					mock<User>(),
+					Object.assign(new WorkflowEntity(), { nodes: [mock<INode>()] }),
+					original.id,
+					{ forceSave: true },
+					serviceAccountCtx(),
+				);
+
+				expect(eventServiceMock.emit).toHaveBeenCalledWith(
+					'workflow-saved',
+					expect.objectContaining({ loginId: 'login-1' }),
+				);
+			});
+
+			test('passes no login id to the workflow-saved event without a context', async () => {
+				const original = setupExistingWorkflow();
+
+				await workflowService.update(
+					mock<User>(),
+					Object.assign(new WorkflowEntity(), { nodes: [mock<INode>()] }),
+					original.id,
+					{ forceSave: true },
+				);
+
+				expect(eventServiceMock.emit).toHaveBeenCalledWith(
+					'workflow-saved',
+					expect.objectContaining({ loginId: undefined }),
+				);
+			});
+
+			test('passes the context to the publication a save triggers', async () => {
+				const original = setupExistingWorkflow();
+				original.activeVersionId = 'v1';
+				userHasScopesMock.mockResolvedValue(true);
+				const activateSpy = vi
+					.spyOn(workflowService, 'activateWorkflow')
+					.mockResolvedValue(mock<WorkflowEntity>());
+				const ctx = serviceAccountCtx();
+
+				await workflowService.update(
+					mock<User>(),
+					Object.assign(new WorkflowEntity(), { nodes: [mock<INode>()] }),
+					original.id,
+					{ forceSave: true, publishIfActive: true },
+					ctx,
+				);
+
+				expect(activateSpy).toHaveBeenCalledExactlyOnceWith(
+					expect.anything(),
+					original.id,
+					expect.anything(),
+					ctx,
+				);
+				expect(activateSpy.mock.calls[0][2]?.versionId).not.toBe('v1');
+			});
+
+			test('passes the context when a settings change re-applies the published version', async () => {
+				const original = setupExistingWorkflow({ executionOrder: 'v0' });
+				original.activeVersionId = 'v1';
+				const activateSpy = vi
+					.spyOn(workflowService, 'activateWorkflow')
+					.mockResolvedValue(mock<WorkflowEntity>());
+				const ctx = serviceAccountCtx();
+
+				await workflowService.update(
+					mock<User>(),
+					createUpdateData({ executionOrder: 'v1' }),
+					original.id,
+					{ forceSave: true },
+					ctx,
+				);
+
+				expect(activateSpy).toHaveBeenCalledExactlyOnceWith(
+					expect.anything(),
+					original.id,
+					{
+						versionId: 'v1',
+						source: 'ui',
+						publicApi: false,
+						publishHistory: 'none',
+					},
+					ctx,
+				);
+			});
 		});
 
 		test('saves metadata without creating a history version', async () => {
@@ -1442,6 +1549,144 @@ describe('WorkflowService', () => {
 				);
 			});
 		});
+
+		describe('redactCallerExecutions', () => {
+			beforeEach(async () => {
+				// Use the real default removal, which drops `redactCallerExecutions: true`.
+				const actual = await vi.importActual<typeof WorkflowHelpers>('@/workflow-helpers');
+				vi.mocked(WorkflowHelpers.removeDefaultValues).mockImplementation(
+					actual.removeDefaultValues,
+				);
+			});
+
+			// `mock()` does not keep `false` values in nested objects, so set the stored
+			// settings on the mock after it is made.
+			function setupStoredCallerRedaction(redactCallerExecutions?: boolean) {
+				const existingWorkflow = setupExistingWorkflow();
+				existingWorkflow.settings =
+					redactCallerExecutions === undefined ? {} : { redactCallerExecutions };
+			}
+
+			const savedSettings = () => workflowRepositoryMock.updateContent.mock.calls[0][1].settings;
+
+			test('requires disableRedaction to turn the setting off', async () => {
+				setupStoredCallerRedaction(undefined);
+				userHasScopesMock.mockResolvedValue(true);
+
+				const user = mock<User>();
+				await workflowService.update(
+					user,
+					createUpdateData({ redactCallerExecutions: false }),
+					'workflow-1',
+					{ forceSave: true },
+				);
+
+				expect(userHasScopesMock).toHaveBeenCalledWith(user, ['workflow:disableRedaction'], false, {
+					projectId: 'project-1',
+				});
+				expect(savedSettings()).toEqual(expect.objectContaining({ redactCallerExecutions: false }));
+			});
+
+			test('strips the setting when the user cannot turn it off', async () => {
+				setupStoredCallerRedaction(undefined);
+				userHasScopesMock.mockResolvedValue(false);
+
+				await workflowService.update(
+					mock<User>(),
+					createUpdateData({ redactCallerExecutions: false }),
+					'workflow-1',
+					{ forceSave: true },
+				);
+
+				expect(savedSettings()).not.toHaveProperty('redactCallerExecutions');
+			});
+
+			test('requires enableRedaction to turn the setting back on', async () => {
+				setupStoredCallerRedaction(false);
+				userHasScopesMock.mockResolvedValue(false);
+
+				const user = mock<User>();
+				await workflowService.update(
+					user,
+					createUpdateData({ redactCallerExecutions: true }),
+					'workflow-1',
+					{ forceSave: true },
+				);
+
+				expect(userHasScopesMock).toHaveBeenCalledWith(user, ['workflow:enableRedaction'], false, {
+					projectId: 'project-1',
+				});
+				expect(savedSettings()).toEqual(expect.objectContaining({ redactCallerExecutions: false }));
+			});
+
+			test('requires enableRedaction for a non-boolean value that turns the setting on', async () => {
+				setupStoredCallerRedaction(false);
+				userHasScopesMock.mockImplementation(
+					async (_user, scopes) =>
+						Array.isArray(scopes) &&
+						scopes.includes('workflow:disableRedaction') &&
+						!scopes.includes('workflow:enableRedaction'),
+				);
+
+				const user = mock<User>();
+				await workflowService.update(
+					user,
+					createUpdateData({ redactCallerExecutions: null }),
+					'workflow-1',
+					{ forceSave: true },
+				);
+
+				expect(userHasScopesMock).toHaveBeenCalledWith(user, ['workflow:enableRedaction'], false, {
+					projectId: 'project-1',
+				});
+				expect(savedSettings()).toEqual(expect.objectContaining({ redactCallerExecutions: false }));
+			});
+
+			test('clears the stored value for a non-boolean value that turns the setting on', async () => {
+				setupStoredCallerRedaction(false);
+				userHasScopesMock.mockResolvedValue(true);
+
+				await workflowService.update(
+					mock<User>(),
+					createUpdateData({ redactCallerExecutions: null }),
+					'workflow-1',
+					{ forceSave: true },
+				);
+
+				expect(savedSettings()).not.toHaveProperty('redactCallerExecutions');
+			});
+
+			test('does not check scopes or change settings when the effective value does not change', async () => {
+				// Not set means on, so sending `true` changes nothing.
+				setupStoredCallerRedaction(undefined);
+
+				const prepared = await workflowService.prepareUpdate(
+					mock<User>(),
+					createUpdateData({ redactCallerExecutions: true }),
+					'workflow-1',
+					{ forceSave: true },
+				);
+
+				expect(userHasScopesMock).not.toHaveBeenCalled();
+				expect(prepared.changes.settings).not.toHaveProperty('redactCallerExecutions');
+				expect(prepared.settingsChanged).toBe(false);
+			});
+
+			test('strips a change when the instance lacks the data-redaction license', async () => {
+				setupStoredCallerRedaction(undefined);
+				licenseStateMock.isDataRedactionLicensed.mockReturnValue(false);
+				userHasScopesMock.mockResolvedValue(true);
+
+				await workflowService.update(
+					mock<User>(),
+					createUpdateData({ redactCallerExecutions: false }),
+					'workflow-1',
+					{ forceSave: true },
+				);
+
+				expect(savedSettings()).not.toHaveProperty('redactCallerExecutions');
+			});
+		});
 	});
 
 	describe('workflow.activate hook', () => {
@@ -1455,9 +1700,7 @@ describe('WorkflowService', () => {
 		let activeWorkflowManagerMock: MockProxy<ActiveWorkflowManager>;
 		let externalHooksMock: MockProxy<ExternalHooks>;
 		let eventServiceMock: MockProxy<EventService>;
-		let scheduleTriggerJobRegistrarMock: MockProxy<ScheduleTriggerJobRegistrar>;
 		let workflowHookContextServiceMock: MockProxy<WorkflowHookContextService>;
-		let pollTriggerJobRegistrarMock: MockProxy<PollTriggerJobRegistrar>;
 		let workflowPublishGuardMock: MockProxy<WorkflowPublishGuardProxy>;
 		let workflowMutationHooksMock: MockProxy<WorkflowMutationHooksProxy>;
 		let policyEnforcementServiceMock: MockProxy<PolicyEnforcementService>;
@@ -1512,9 +1755,7 @@ describe('WorkflowService', () => {
 			activeWorkflowManagerMock = mock();
 			externalHooksMock = mock<ExternalHooks>();
 			eventServiceMock = mock<EventService>();
-			scheduleTriggerJobRegistrarMock = mock();
 			workflowHookContextServiceMock = mock<WorkflowHookContextService>();
-			pollTriggerJobRegistrarMock = mock();
 			workflowPublishGuardMock = mock<WorkflowPublishGuardProxy>();
 			workflowMutationHooksMock = mock<WorkflowMutationHooksProxy>();
 			// Stands in for the dummy always-allow check: with no backend registered the
@@ -1558,8 +1799,6 @@ describe('WorkflowService', () => {
 				mock(), // projectRepository
 				mock(), // redactionEnforcementService
 				mock(), // workflowPublicationNotifier
-				scheduleTriggerJobRegistrarMock, // scheduleTriggerJobRegistrar
-				pollTriggerJobRegistrarMock, // pollTriggerJobRegistrar
 				mock(), // workflowScheduledJobOwner
 				mock(), // durableJobProvisioner
 				mock(), // workflowPublishedVersionRepository
@@ -1572,6 +1811,9 @@ describe('WorkflowService', () => {
 				mock(), // errorWorkflowValidationService
 				mock(), // restrictedNodeTypesProvider
 				mock(),
+				mock(), // projectScopeService
+				mock(),
+				mock(), // WorkflowVersionedSettingsService
 			);
 
 			// Bypass validation internals
@@ -1824,7 +2066,7 @@ describe('WorkflowService', () => {
 				'_addToActiveWorkflowManager',
 			).mockResolvedValue(undefined);
 
-			const user = mock<User>({
+			const person = Object.assign(new Person(), {
 				id: 'user-1',
 				email: 'actor@example.com',
 				firstName: 'Ada',
@@ -1832,11 +2074,14 @@ describe('WorkflowService', () => {
 				role: mock<Role>({ slug: 'global:admin' }),
 			});
 
-			await workflowService.activateWorkflow(user, WORKFLOW_ID, {
+			await workflowService.activateWorkflow(person, WORKFLOW_ID, {
 				versionId: TARGET_VERSION_ID,
 			});
 
-			expect(workflowPublishGuardMock.assertCanPublish).toHaveBeenCalledWith(WORKFLOW_ID);
+			expect(workflowPublishGuardMock.assertCanPublish).toHaveBeenCalledWith(WORKFLOW_ID, {
+				versionId: TARGET_VERSION_ID,
+				fromSourceControlPull: false,
+			});
 			expect(externalHooksMock.run).toHaveBeenCalledTimes(1);
 			const [hookName, hookArgs] = externalHooksMock.run.mock.calls[0] as [
 				string,
@@ -1942,7 +2187,104 @@ describe('WorkflowService', () => {
 			expect(workflowRepositoryMock.update).not.toHaveBeenCalled();
 		});
 
-		test('deactivating through the outbox removes the durable schedule jobs in the same transaction, without routing through the leader', async () => {
+		describe('login id', () => {
+			const arrangeOutboxTransaction = () => {
+				const managerMock = mock<EntityManager>();
+				(managerMock.transaction as unknown as Mock).mockImplementation(
+					async (runInTransaction: (entityManager: EntityManager) => Promise<unknown>) =>
+						await runInTransaction(mock<EntityManager>()),
+				);
+				Object.defineProperty(workflowRepositoryMock, 'manager', {
+					value: managerMock,
+					configurable: true,
+				});
+			};
+
+			test.each([
+				['current publication path', false],
+				['outbox publication path', true],
+			] as const)(
+				'passes the login id to the activated and deactivated events on the %s',
+				async (_path, useWorkflowPublicationService) => {
+					globalConfigMock.workflows.useWorkflowPublicationService = useWorkflowPublicationService;
+					if (useWorkflowPublicationService) arrangeOutboxTransaction();
+					const workflow = makeWorkflowEntity({ activeVersionId: PREVIOUS_VERSION_ID });
+					workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
+					workflowHistoryServiceMock.getVersion.mockResolvedValue(makeVersionToActivate());
+					workflowRepositoryMock.findOne.mockResolvedValue(workflow);
+					externalHooksMock.run.mockResolvedValue(undefined);
+
+					await workflowService.activateWorkflow(
+						mock<User>(),
+						WORKFLOW_ID,
+						{
+							versionId: TARGET_VERSION_ID,
+							source: 'api',
+							publicApi: 'other',
+						},
+						serviceAccountCtx(),
+					);
+
+					expect(eventServiceMock.emit).toHaveBeenCalledWith(
+						'workflow-deactivated',
+						expect.objectContaining({
+							deactivatedVersionId: PREVIOUS_VERSION_ID,
+							loginId: 'login-1',
+						}),
+					);
+					expect(eventServiceMock.emit).toHaveBeenCalledWith(
+						'workflow-activated',
+						expect.objectContaining({ publicApi: 'other', loginId: 'login-1' }),
+					);
+				},
+			);
+
+			test('passes no login id to the activated event without a context', async () => {
+				const workflow = makeWorkflowEntity({ activeVersionId: null });
+				workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
+				workflowHistoryServiceMock.getVersion.mockResolvedValue(makeVersionToActivate());
+				workflowRepositoryMock.findOne.mockResolvedValue(
+					makeWorkflowEntity({ activeVersionId: TARGET_VERSION_ID }),
+				);
+				externalHooksMock.run.mockResolvedValue(undefined);
+
+				await workflowService.activateWorkflow(mock<User>(), WORKFLOW_ID, {
+					versionId: TARGET_VERSION_ID,
+				});
+
+				expect(eventServiceMock.emit).toHaveBeenCalledWith(
+					'workflow-activated',
+					expect.objectContaining({ loginId: undefined }),
+				);
+				expect(eventServiceMock.emit).not.toHaveBeenCalledWith(
+					'workflow-deactivated',
+					expect.anything(),
+				);
+			});
+
+			test('passes the login id to the deactivated event when unpublishing', async () => {
+				const workflow = makeWorkflowEntity({ activeVersionId: PREVIOUS_VERSION_ID });
+				workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
+				externalHooksMock.run.mockResolvedValue(undefined);
+
+				await workflowService.deactivateWorkflow(
+					mock<User>(),
+					WORKFLOW_ID,
+					{ source: 'api' },
+					serviceAccountCtx(),
+				);
+
+				expect(eventServiceMock.emit).toHaveBeenCalledExactlyOnceWith(
+					'workflow-deactivated',
+					expect.objectContaining({
+						deactivatedVersionId: PREVIOUS_VERSION_ID,
+						loginId: 'login-1',
+					}),
+				);
+			});
+		});
+
+		test('deactivating through the outbox clears the active version without routing through the leader', async () => {
 			globalConfigMock.workflows.useWorkflowPublicationService = true;
 
 			const workflow = makeWorkflowEntity({ activeVersionId: PREVIOUS_VERSION_ID });
@@ -1963,19 +2305,10 @@ describe('WorkflowService', () => {
 
 			await workflowService.deactivateWorkflow(user, WORKFLOW_ID);
 
-			// active=false and the durable-job removal commit in the same transaction
 			expect(trx.update).toHaveBeenCalledWith(
 				WorkflowEntity,
 				{ id: WORKFLOW_ID },
 				expect.objectContaining({ active: false, activeVersionId: null }),
-			);
-			expect(scheduleTriggerJobRegistrarMock.removeWorkflowInTransaction).toHaveBeenCalledWith(
-				trx,
-				WORKFLOW_ID,
-			);
-			expect(pollTriggerJobRegistrarMock.removeWorkflowInTransaction).toHaveBeenCalledWith(
-				trx,
-				WORKFLOW_ID,
 			);
 			// in-memory teardown is left to the leader, not run here
 			expect(activeWorkflowManagerMock.remove).not.toHaveBeenCalled();
@@ -2007,7 +2340,7 @@ describe('WorkflowService', () => {
 
 			externalHooksMock.run.mockResolvedValue(undefined);
 
-			const user = mock<User>({
+			const person = Object.assign(new Person(), {
 				id: 'user-1',
 				email: 'actor@example.com',
 				firstName: 'Ada',
@@ -2015,7 +2348,7 @@ describe('WorkflowService', () => {
 				role: mock<Role>({ slug: 'global:admin' }),
 			});
 
-			await workflowService.deactivateWorkflow(user, WORKFLOW_ID);
+			await workflowService.deactivateWorkflow(person, WORKFLOW_ID);
 
 			expect(externalHooksMock.run).toHaveBeenCalledTimes(1);
 			const [hookName, hookArgs] = externalHooksMock.run.mock.calls[0] as [
@@ -2264,6 +2597,8 @@ describe('WorkflowService', () => {
 		let globalConfigMock: MockProxy<GlobalConfig>;
 		let activeWorkflowManagerMock: MockProxy<ActiveWorkflowManager>;
 		let externalHooksMock: MockProxy<ExternalHooks>;
+		let workflowIndexServiceMock: MockProxy<WorkflowIndexService>;
+		let eventServiceMock: MockProxy<EventService>;
 
 		const WORKFLOW_ID = 'workflow-1';
 		const ACTIVE_VERSION_ID = 'v1';
@@ -2290,6 +2625,8 @@ describe('WorkflowService', () => {
 			});
 			activeWorkflowManagerMock = mock();
 			externalHooksMock = mock<ExternalHooks>();
+			workflowIndexServiceMock = mock<WorkflowIndexService>();
+			eventServiceMock = mock<EventService>();
 
 			workflowRepositoryMock.create.mockImplementation(
 				(data) => Object.assign(new WorkflowEntity(), data) as WorkflowEntity,
@@ -2308,7 +2645,7 @@ describe('WorkflowService', () => {
 				mock(), // roleService
 				mock(), // projectService
 				mock(), // executionPersistence
-				mock(), // eventService
+				eventServiceMock, // eventService
 				globalConfigMock, // globalConfig
 				mock(), // folderRepository
 				mock(), // workflowFinderService
@@ -2321,8 +2658,6 @@ describe('WorkflowService', () => {
 				mock(), // projectRepository
 				mock(), // redactionEnforcementService
 				mock(), // workflowPublicationNotifier
-				mock(), // scheduleTriggerJobRegistrar
-				mock(), // pollTriggerJobRegistrar
 				mock(), // workflowScheduledJobOwner
 				mock(), // durableJobProvisioner
 				mock(), // workflowPublishedVersionRepository
@@ -2335,6 +2670,41 @@ describe('WorkflowService', () => {
 				mock(), // errorWorkflowValidationService
 				mock(), // restrictedNodeTypesProvider
 				mock(),
+				mock(), // projectScopeService
+				workflowIndexServiceMock,
+				mock(), // WorkflowVersionedSettingsService
+			);
+		});
+
+		test('removes the published dependency index after teardown', async () => {
+			workflowRepositoryMock.findOne.mockResolvedValue(makeWorkflowEntity());
+
+			await workflowService.deactivateWorkflowAsSystem(WORKFLOW_ID, 'memory-guard');
+
+			expect(workflowIndexServiceMock.removePublishedDependenciesForWorkflow).toHaveBeenCalledWith(
+				WORKFLOW_ID,
+			);
+			expect(workflowRepositoryMock.update.mock.invocationCallOrder[0]).toBeLessThan(
+				workflowIndexServiceMock.removePublishedDependenciesForWorkflow.mock.invocationCallOrder[0],
+			);
+		});
+
+		test('emits workflow-deactivated-by-system with the reason after teardown', async () => {
+			workflowRepositoryMock.findOne.mockResolvedValue(makeWorkflowEntity());
+
+			await workflowService.deactivateWorkflowAsSystem(WORKFLOW_ID, 'memory-guard');
+
+			expect(eventServiceMock.emit).toHaveBeenCalledExactlyOnceWith(
+				'workflow-deactivated-by-system',
+				{
+					workflowId: WORKFLOW_ID,
+					workflowName: 'My workflow',
+					deactivatedVersionId: ACTIVE_VERSION_ID,
+					reason: 'memory-guard',
+				},
+			);
+			expect(workflowRepositoryMock.update.mock.invocationCallOrder[0]).toBeLessThan(
+				eventServiceMock.emit.mock.invocationCallOrder[0],
 			);
 		});
 
@@ -2343,7 +2713,7 @@ describe('WorkflowService', () => {
 			externalHooksMock.run.mockRejectedValue(new Error('Code freeze in effect'));
 
 			await expect(
-				workflowService.deactivateWorkflowAsSystem(WORKFLOW_ID),
+				workflowService.deactivateWorkflowAsSystem(WORKFLOW_ID, 'memory-guard'),
 			).resolves.toBeUndefined();
 
 			expect(activeWorkflowManagerMock.remove).toHaveBeenCalledWith(WORKFLOW_ID);
@@ -2359,10 +2729,21 @@ describe('WorkflowService', () => {
 			});
 		});
 
+		test('calls the workflow.deactivate hook with the workflow and the hook context only', async () => {
+			workflowRepositoryMock.findOne.mockResolvedValue(makeWorkflowEntity());
+
+			await workflowService.deactivateWorkflowAsSystem(WORKFLOW_ID, 'memory-guard');
+
+			expect(externalHooksMock.run).toHaveBeenCalledExactlyOnceWith('workflow.deactivate', [
+				expect.objectContaining({ id: WORKFLOW_ID }),
+				expect.anything(),
+			]);
+		});
+
 		test('does nothing when the workflow does not exist', async () => {
 			workflowRepositoryMock.findOne.mockResolvedValue(null);
 
-			await workflowService.deactivateWorkflowAsSystem(WORKFLOW_ID);
+			await workflowService.deactivateWorkflowAsSystem(WORKFLOW_ID, 'memory-guard');
 
 			expect(externalHooksMock.run).not.toHaveBeenCalled();
 			expect(activeWorkflowManagerMock.remove).not.toHaveBeenCalled();
@@ -2375,12 +2756,16 @@ describe('WorkflowService', () => {
 				makeWorkflowEntity({ active: false, activeVersionId: null }),
 			);
 
-			await workflowService.deactivateWorkflowAsSystem(WORKFLOW_ID);
+			await workflowService.deactivateWorkflowAsSystem(WORKFLOW_ID, 'memory-guard');
 
 			expect(externalHooksMock.run).not.toHaveBeenCalled();
 			expect(activeWorkflowManagerMock.remove).not.toHaveBeenCalled();
 			expect(workflowRepositoryMock.update).not.toHaveBeenCalled();
 			expect(workflowPublishHistoryRepositoryMock.addRecord).not.toHaveBeenCalled();
+			expect(
+				workflowIndexServiceMock.removePublishedDependenciesForWorkflow,
+			).not.toHaveBeenCalled();
+			expect(eventServiceMock.emit).not.toHaveBeenCalled();
 		});
 	});
 
@@ -2465,8 +2850,6 @@ describe('WorkflowService', () => {
 				mock(), // projectRepository
 				mock(), // redactionEnforcementService
 				mock(), // workflowPublicationNotifier
-				mock(), // scheduleTriggerJobRegistrar
-				mock(), // pollTriggerJobRegistrar
 				workflowScheduledJobOwnerMock, // workflowScheduledJobOwner
 				durableJobProvisionerMock, // durableJobProvisioner
 				workflowPublishedVersionRepositoryMock, // workflowPublishedVersionRepository
@@ -2479,6 +2862,9 @@ describe('WorkflowService', () => {
 				mock(), // errorWorkflowValidationService
 				mock(), // restrictedNodeTypesProvider
 				mock(),
+				mock(), // projectScopeService
+				mock(),
+				mock(), // WorkflowVersionedSettingsService
 			);
 		});
 
@@ -2499,6 +2885,41 @@ describe('WorkflowService', () => {
 				projectId: 'project-1',
 				publicApi: false,
 			});
+		});
+
+		test('passes the login id to the workflow-deleted event', async () => {
+			const workflow = makeWorkflowEntity({ isArchived: true });
+			workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
+
+			await workflowService.delete(
+				mock<User>({ id: 'user-1' }),
+				WORKFLOW_ID,
+				false,
+				undefined,
+				serviceAccountCtx(),
+			);
+
+			expect(deleteEventServiceMock.emit).toHaveBeenCalledWith(
+				'workflow-deleted',
+				expect.objectContaining({ loginId: 'login-1' }),
+			);
+		});
+
+		test('deleteForPublicApi forwards the context to the workflow-deleted event', async () => {
+			const workflow = makeWorkflowEntity({ isArchived: false });
+			workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
+
+			await workflowService.deleteForPublicApi(
+				mock<User>({ id: 'user-1' }),
+				WORKFLOW_ID,
+				'other',
+				serviceAccountCtx(),
+			);
+
+			expect(deleteEventServiceMock.emit).toHaveBeenCalledWith(
+				'workflow-deleted',
+				expect.objectContaining({ publicApi: 'other', loginId: 'login-1' }),
+			);
 		});
 
 		test('deletes the workflow even when resolving its project throws', async () => {
@@ -2697,7 +3118,7 @@ describe('WorkflowService', () => {
 			const workflow = makeWorkflowEntity({ isArchived: true, activeVersionId: null });
 			workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
 
-			const user = mock<User>({
+			const person = Object.assign(new Person(), {
 				id: 'user-1',
 				email: 'actor@example.com',
 				firstName: 'Ada',
@@ -2705,7 +3126,7 @@ describe('WorkflowService', () => {
 				role: mock<Role>({ slug: 'global:admin' }),
 			});
 
-			await workflowService.delete(user, WORKFLOW_ID, true);
+			await workflowService.delete(person, WORKFLOW_ID, true);
 
 			const expectedActor: WorkflowLifecycleHookActor = {
 				id: 'user-1',
@@ -2778,8 +3199,6 @@ describe('WorkflowService', () => {
 				mock(), // projectRepository
 				mock(), // redactionEnforcementService
 				mock(), // workflowPublicationNotifier
-				mock(), // scheduleTriggerJobRegistrar
-				mock(), // pollTriggerJobRegistrar
 				mock(), // workflowScheduledJobOwner
 				mock(), // durableJobProvisioner
 				mock(), // workflowPublishedVersionRepository
@@ -2792,6 +3211,9 @@ describe('WorkflowService', () => {
 				mock(), // errorWorkflowValidationService
 				mock(), // restrictedNodeTypesProvider
 				mock(),
+				mock(), // projectScopeService
+				mock(),
+				mock(), // WorkflowVersionedSettingsService
 			);
 		});
 
@@ -2809,7 +3231,7 @@ describe('WorkflowService', () => {
 			workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
 			workflowRepositoryMock.get.mockResolvedValue(workflow);
 
-			const user = mock<User>({
+			const person = Object.assign(new Person(), {
 				id: 'user-1',
 				email: 'actor@example.com',
 				firstName: 'Ada',
@@ -2818,7 +3240,7 @@ describe('WorkflowService', () => {
 			});
 
 			await workflowService.update(
-				user,
+				person,
 				{ nodes: [], connections: {} } as unknown as WorkflowEntity,
 				WORKFLOW_ID,
 			);
@@ -2955,8 +3377,6 @@ describe('WorkflowService', () => {
 				mock(), // projectRepository
 				mock(), // redactionEnforcementService
 				mock(), // workflowPublicationNotifier
-				mock(), // scheduleTriggerJobRegistrar
-				mock(), // pollTriggerJobRegistrar
 				mock(), // workflowScheduledJobOwner
 				mock(), // durableJobProvisioner
 				mock(), // workflowPublishedVersionRepository
@@ -2969,6 +3389,9 @@ describe('WorkflowService', () => {
 				mock(), // errorWorkflowValidationService
 				mock(), // restrictedNodeTypesProvider
 				mock(),
+				mock(), // projectScopeService
+				mock(),
+				mock(), // WorkflowVersionedSettingsService
 			);
 		});
 
@@ -3081,6 +3504,7 @@ describe('WorkflowService', () => {
 		let workflowRepositoryMock: MockProxy<WorkflowRepository>;
 		let externalHooksMock: MockProxy<ExternalHooks>;
 		let workflowMutationHooksMock: MockProxy<WorkflowMutationHooksProxy>;
+		let eventServiceMock: MockProxy<EventService>;
 
 		const WORKFLOW_ID = 'workflow-1';
 
@@ -3093,7 +3517,7 @@ describe('WorkflowService', () => {
 		};
 
 		function makeActingUser() {
-			return mock<User>({
+			return Object.assign(new Person(), {
 				id: 'user-1',
 				email: 'actor@example.com',
 				firstName: 'Ada',
@@ -3118,6 +3542,7 @@ describe('WorkflowService', () => {
 			workflowRepositoryMock = mock();
 			externalHooksMock = mock<ExternalHooks>();
 			workflowMutationHooksMock = mock<WorkflowMutationHooksProxy>();
+			eventServiceMock = mock<EventService>();
 
 			workflowService = new WorkflowService(
 				mock(), // logger
@@ -3132,7 +3557,7 @@ describe('WorkflowService', () => {
 				mock(), // roleService
 				mock(), // projectService
 				mock(), // executionPersistence
-				mock(), // eventService
+				eventServiceMock, // eventService
 				mock(), // globalConfig
 				mock(), // folderRepository
 				workflowFinderServiceMock, // workflowFinderService
@@ -3145,8 +3570,6 @@ describe('WorkflowService', () => {
 				mock(), // projectRepository
 				mock(), // redactionEnforcementService
 				mock(), // workflowPublicationNotifier
-				mock(), // scheduleTriggerJobRegistrar
-				mock(), // pollTriggerJobRegistrar
 				mock(), // workflowScheduledJobOwner
 				mock(), // durableJobProvisioner
 				mock(), // workflowPublishedVersionRepository
@@ -3159,6 +3582,9 @@ describe('WorkflowService', () => {
 				mock(), // errorWorkflowValidationService
 				mock(), // restrictedNodeTypesProvider
 				mock(),
+				mock(), // projectScopeService
+				mock(),
+				mock(), // WorkflowVersionedSettingsService
 			);
 		});
 
@@ -3209,6 +3635,64 @@ describe('WorkflowService', () => {
 			expect(workflowMutationHooksMock.beforeWorkflowDeleted).not.toHaveBeenCalled();
 			expect(workflowMutationHooksMock.afterWorkflowsTransferred).not.toHaveBeenCalled();
 		});
+
+		test('passes the login id to the workflow-archived event', async () => {
+			const workflow = makeWorkflowEntity({ isArchived: false, activeVersionId: null });
+			workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
+
+			await workflowService.archive(makeActingUser(), WORKFLOW_ID, {}, serviceAccountCtx());
+
+			expect(eventServiceMock.emit).toHaveBeenCalledWith(
+				'workflow-archived',
+				expect.objectContaining({ workflowId: WORKFLOW_ID, loginId: 'login-1' }),
+			);
+		});
+
+		test('passes the login id to the workflow-unarchived event', async () => {
+			const workflow = makeWorkflowEntity({ isArchived: true });
+			workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
+
+			await workflowService.unarchive(makeActingUser(), WORKFLOW_ID, {}, serviceAccountCtx());
+
+			expect(eventServiceMock.emit).toHaveBeenCalledWith(
+				'workflow-unarchived',
+				expect.objectContaining({ workflowId: WORKFLOW_ID, loginId: 'login-1' }),
+			);
+		});
+
+		test('archiveForPublicApi forwards the context to the workflow-archived event', async () => {
+			const workflow = makeWorkflowEntity({ isArchived: false, activeVersionId: null });
+			workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
+
+			await workflowService.archiveForPublicApi(
+				makeActingUser(),
+				WORKFLOW_ID,
+				'other',
+				serviceAccountCtx(),
+			);
+
+			expect(eventServiceMock.emit).toHaveBeenCalledWith(
+				'workflow-archived',
+				expect.objectContaining({ publicApi: 'other', loginId: 'login-1' }),
+			);
+		});
+
+		test('unarchiveForPublicApi forwards the context to the workflow-unarchived event', async () => {
+			const workflow = makeWorkflowEntity({ isArchived: true });
+			workflowFinderServiceMock.findWorkflowForUser.mockResolvedValue(workflow);
+
+			await workflowService.unarchiveForPublicApi(
+				makeActingUser(),
+				WORKFLOW_ID,
+				'other',
+				serviceAccountCtx(),
+			);
+
+			expect(eventServiceMock.emit).toHaveBeenCalledWith(
+				'workflow-unarchived',
+				expect.objectContaining({ publicApi: 'other', loginId: 'login-1' }),
+			);
+		});
 	});
 
 	describe('updateWorkflowTags()', () => {
@@ -3251,8 +3735,6 @@ describe('WorkflowService', () => {
 				mock(), // projectRepository
 				mock(), // redactionEnforcementService
 				mock(), // workflowPublicationNotifier
-				mock(), // scheduleTriggerJobRegistrar
-				mock(), // pollTriggerJobRegistrar
 				mock(), // workflowScheduledJobOwner
 				mock(), // durableJobProvisioner
 				mock(), // workflowPublishedVersionRepository
@@ -3265,6 +3747,9 @@ describe('WorkflowService', () => {
 				mock(), // errorWorkflowValidationService
 				mock(), // restrictedNodeTypesProvider
 				mock(),
+				mock(), // projectScopeService
+				mock(),
+				mock(), // WorkflowVersionedSettingsService
 			);
 		});
 
@@ -3360,8 +3845,6 @@ describe('WorkflowService', () => {
 				mock(), // projectRepository
 				mock(), // redactionEnforcementService
 				mock(), // workflowPublicationNotifier
-				mock(), // scheduleTriggerJobRegistrar
-				mock(), // pollTriggerJobRegistrar
 				mock(), // workflowScheduledJobOwner
 				mock(), // durableJobProvisioner
 				mock(), // workflowPublishedVersionRepository
@@ -3374,6 +3857,9 @@ describe('WorkflowService', () => {
 				errorWorkflowValidationServiceMock, // errorWorkflowValidationService
 				mock(), // restrictedNodeTypesProvider
 				mock(),
+				mock(), // projectScopeService
+				mock(),
+				mock(), // WorkflowVersionedSettingsService
 			);
 
 			vi.mocked(WorkflowHelpers.removeDefaultValues).mockImplementation((settings) => settings);

@@ -1,24 +1,28 @@
+import type { AgentDefinitionService } from '@/modules/agents/agent-definition.service';
+import { TransactionRunner } from '@n8n/db';
 // Experiment cleanup (123_surface_mcp_to_claude_trial_users): restore a type-only EventService import; keep the import.
-import { EventService } from '@n8n/backend-services';
+import { EventService, type PostHogClient, type TelemetryProxy } from '@n8n/backend-services';
 /* eslint-disable @typescript-eslint/unbound-method -- mock-based tests intentionally reference unbound methods */
 import type { AgentIntegrationConfig, AgentJsonConfig } from '@n8n/api-types';
 import type { User } from '@n8n/db';
+import { BadRequestError, OperationalError, UserError } from '@n8n/errors';
 import { TELEMETRY_EVENT } from '@n8n/telemetry';
-import { OperationalError, UserError } from 'n8n-workflow';
 import { mock } from 'vitest-mock-extended';
+import type { InstanceSettings } from 'n8n-core';
 
 import type { CredentialsService } from '@/credentials/credentials.service';
-import type { PostHogClient } from '@/posthog';
 
-import { N8nChatFlagService } from '../integrations/platforms/n8n-chat-flag.service';
-import type { Telemetry } from '@/telemetry';
+import { N8nChatFlagService } from '../integrations/platforms/n8n-chat/n8n-chat-flag.service';
 
 import { AgentIntegrationPersistenceService } from '../agent-integration-persistence.service';
 import { AgentModificationTelemetryService } from '../agent-modification-telemetry.service';
 import type { AgentRuntimeCacheService } from '../agent-runtime-cache.service';
 import type { AgentSetupCompletionService } from '../agent-setup-completion.service';
 import type { ProjectAgent } from '../entities/agent.entity';
-import type { ChatIntegrationRegistry } from '../integrations/agent-chat-integration';
+import type {
+	AgentChatIntegration,
+	ChatIntegrationRegistry,
+} from '../integrations/agent-chat-integration';
 import type { AgentRepository } from '../repositories/agent.repository';
 import { createAgentSkillRefsService, storedAgentConfig } from './test-utils/stored-agent-config';
 
@@ -35,7 +39,7 @@ const blankConfig: AgentJsonConfig = {
 
 const configuredConfig: AgentJsonConfig = {
 	name: 'Support Agent',
-	model: 'anthropic/claude-sonnet-4-5',
+	model: 'anthropic/claude-sonnet-5-5',
 	instructions: 'Help users',
 };
 
@@ -59,7 +63,7 @@ function setup(options: SetupOptions = {}) {
 	const runtimeCacheService = mock<AgentRuntimeCacheService>();
 	const chatIntegrationRegistry = mock<ChatIntegrationRegistry>();
 	const eventService = mock<EventService>();
-	const telemetry = mock<Telemetry>();
+	const telemetry = mock<TelemetryProxy>();
 	const credentialsService = mock<CredentialsService>();
 	const setupCompletionService = mock<AgentSetupCompletionService>();
 	const postHogClient = mock<PostHogClient>();
@@ -105,11 +109,17 @@ function setup(options: SetupOptions = {}) {
 			chatIntegrationRegistry,
 			eventService,
 			// Experiment cleanup (123_surface_mcp_to_claude_trial_users): remove only the mock<EventService>() argument.
-			new AgentModificationTelemetryService(telemetry, mock<EventService>()),
+			new AgentModificationTelemetryService(
+				telemetry,
+				mock<InstanceSettings>(),
+				mock<EventService>(),
+			),
 			credentialsService,
 			setupCompletionService,
 			createAgentSkillRefsService(),
 			new N8nChatFlagService(postHogClient),
+			mock<AgentDefinitionService>(),
+			historyTransactionRunner(),
 		),
 		agent,
 		row,
@@ -290,6 +300,7 @@ describe('AgentIntegrationPersistenceService', () => {
 				[{ type: 'slack', credentialId: 'slack-1' }],
 				{ revision: 0, versionId: 'version-1', activeVersionId: 'version-1' },
 				expect.not.stringMatching('^version-1$'),
+				{},
 			);
 		});
 
@@ -357,6 +368,75 @@ describe('AgentIntegrationPersistenceService', () => {
 					settings: { accessMode: 'private', allowedUsers: ['@alice'] },
 				},
 				{ type: 'linear', credentialId: 'linear-1' },
+			]);
+		});
+
+		describe('platform with one connection per agent', () => {
+			const teams = (credentialId: string): AgentIntegrationConfig => ({
+				type: 'teams',
+				credentialId,
+			});
+
+			function setupTeams(integrations: AgentIntegrationConfig[]) {
+				const context = setup({ integrations });
+				context.chatIntegrationRegistry.get.mockReturnValue(
+					mock<AgentChatIntegration>({ singleConnectionPerAgent: true }),
+				);
+				return context;
+			}
+
+			it('rejects a second credential that does not replace the first', async () => {
+				const { service, agent, row } = setupTeams([teams('teams-1')]);
+
+				await expect(
+					service.applyIntegrationDelta(agent, { add: teams('teams-2') }, byUser),
+				).rejects.toThrow(BadRequestError);
+				expect(row.integrations).toEqual([teams('teams-1')]);
+			});
+
+			it('accepts a second credential that replaces the first', async () => {
+				const { service, agent, row } = setupTeams([teams('teams-1')]);
+
+				await service.applyIntegrationDelta(
+					agent,
+					{ add: teams('teams-2'), remove: teams('teams-1') },
+					byUser,
+				);
+
+				expect(row.integrations).toEqual([teams('teams-2')]);
+			});
+
+			it('accepts the same credential again', async () => {
+				const { service, agent, row } = setupTeams([teams('teams-1')]);
+
+				await service.applyIntegrationDelta(agent, { add: teams('teams-1') }, byUser);
+
+				expect(row.integrations).toEqual([teams('teams-1')]);
+			});
+
+			it('lets an agent that holds two remove one', async () => {
+				const { service, agent, row } = setupTeams([teams('teams-1'), teams('teams-2')]);
+
+				await service.applyIntegrationDelta(agent, { remove: teams('teams-2') }, byUser);
+
+				expect(row.integrations).toEqual([teams('teams-1')]);
+			});
+		});
+
+		it('keeps a second credential beside the first on a platform that allows it', async () => {
+			const { service, agent, row } = setup({
+				integrations: [{ type: 'discord', credentialId: 'discord-1' }],
+			});
+
+			await service.applyIntegrationDelta(
+				agent,
+				{ add: { type: 'discord', credentialId: 'discord-2' } },
+				byUser,
+			);
+
+			expect(row.integrations).toEqual([
+				{ type: 'discord', credentialId: 'discord-1' },
+				{ type: 'discord', credentialId: 'discord-2' },
 			]);
 		});
 
@@ -762,6 +842,7 @@ describe('AgentIntegrationPersistenceService', () => {
 			expect(credentialsService.getCredentialsAUserCanUseInAWorkflow).toHaveBeenCalledWith(user, {
 				projectId,
 				excludePersonalRoute: true,
+				excludeResolvable: true,
 			});
 			expect(emitSetupCompleted).toHaveBeenCalledOnce();
 			expect(agentRepository.updateIntegrations.mock.invocationCallOrder[0]).toBeLessThan(
@@ -788,7 +869,7 @@ describe('AgentIntegrationPersistenceService', () => {
 	});
 
 	describe('modification telemetry', () => {
-		it('reports the first channel on a blank agent as a creation', async () => {
+		it('reports the first channel on a saved draft as a modification', async () => {
 			const { service, agent, telemetry } = setup({ schema: blankConfig });
 
 			await service.applyIntegrationDelta(
@@ -798,18 +879,19 @@ describe('AgentIntegrationPersistenceService', () => {
 			);
 
 			expect(telemetry.track).toHaveBeenCalledWith(
-				TELEMETRY_EVENT.AGENTS.USER_CREATED_AGENT,
+				TELEMETRY_EVENT.AGENTS.USER_MODIFIED_AGENT,
 				expect.objectContaining({
 					agent_id: agentId,
 					project_id: projectId,
 					user_id: user.id,
 					changed_parts: ['triggers'],
+					changed_settings: [],
 					trigger_count: 1,
 					event_version: '2',
 				}),
 			);
 			expect(telemetry.track).not.toHaveBeenCalledWith(
-				TELEMETRY_EVENT.AGENTS.USER_MODIFIED_AGENT,
+				TELEMETRY_EVENT.AGENTS.USER_CREATED_AGENT,
 				expect.anything(),
 			);
 		});
@@ -831,7 +913,7 @@ describe('AgentIntegrationPersistenceService', () => {
 					agent_id: agentId,
 					changed_parts: ['triggers'],
 					trigger_count: 2,
-					event_version: '1',
+					event_version: '2',
 				}),
 			);
 			expect(telemetry.track).not.toHaveBeenCalledWith(
@@ -859,3 +941,9 @@ describe('AgentIntegrationPersistenceService', () => {
 		});
 	});
 });
+
+function historyTransactionRunner() {
+	const runner = mock<TransactionRunner>();
+	runner.run.mockImplementation(async (ctx, fn) => await fn(ctx));
+	return runner;
+}

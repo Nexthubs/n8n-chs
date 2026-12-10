@@ -15,7 +15,8 @@ import type {
 	IGetExecutePollFunctions,
 	StorageConfig,
 } from 'n8n-core';
-import { UnexpectedError, UserError, Workflow } from 'n8n-workflow';
+import { Workflow } from 'n8n-workflow';
+import { UnexpectedError, UserError } from '@n8n/errors';
 import type {
 	Cron,
 	CronExpression,
@@ -603,7 +604,7 @@ describe('TriggerExecutionContextFactory', () => {
 		});
 
 		describe('emitError', () => {
-			test('delegates to the injected onTriggerFailure callback', () => {
+			test('delegates to the injected onTriggerFailure callback with the registration check', () => {
 				const onTriggerFailure =
 					vi.fn<(...args: Parameters<TriggerFailureHandler>) => () => void>();
 				const workflowData = mock<WorkflowEntity>({ id: 'wf-1', name: 'Test Workflow' });
@@ -622,7 +623,15 @@ describe('TriggerExecutionContextFactory', () => {
 					onTriggerFailure,
 					scheduleCollectionSession,
 				);
-				const context = getTriggerFunctions(workflow, node, additionalData, mode, activation);
+				const isCurrentRegistration = () => true;
+				const context = getTriggerFunctions(
+					workflow,
+					node,
+					additionalData,
+					mode,
+					activation,
+					isCurrentRegistration,
+				);
 
 				const error = new Error('Trigger connection failed');
 				context.emitError(error);
@@ -633,7 +642,37 @@ describe('TriggerExecutionContextFactory', () => {
 					workflowData,
 					mode,
 					activation,
+					isCurrentRegistration,
 				});
+			});
+
+			test('treats the registration as current when the caller passes no registration check', () => {
+				const onTriggerFailure =
+					vi.fn<(...args: Parameters<TriggerFailureHandler>) => () => void>();
+				const workflowData = mock<WorkflowEntity>({ id: 'wf-1', name: 'Test Workflow' });
+				const additionalData = mock<IWorkflowExecuteAdditionalData>();
+				const mode: WorkflowExecuteMode = 'trigger';
+				const activation: WorkflowActivateMode = 'activate';
+				const getTriggerFunctions = factory.getExecuteTriggerFunctions(
+					workflowData,
+					additionalData,
+					mode,
+					activation,
+					async () => workflowData,
+					onTriggerFailure,
+					scheduleCollectionSession,
+				);
+				const context = getTriggerFunctions(
+					mock<Workflow>({ name: 'Test Workflow' }),
+					mock<INode>({ name: 'Trigger Node' }),
+					additionalData,
+					mode,
+					activation,
+				);
+
+				context.emitError(new Error('Trigger connection failed'));
+
+				expect(onTriggerFailure.mock.calls[0][0].isCurrentRegistration()).toBe(true);
 			});
 		});
 
@@ -1117,6 +1156,22 @@ describe('TriggerExecutionContextFactory', () => {
 			expect(workflowStaticDataService.saveStaticData).toHaveBeenCalledWith(workflow);
 		});
 
+		test('keeps an unmigrated poll on the node static data it started with when the bucket is replaced', async () => {
+			pollCursorService.resolveCursor.mockResolvedValue({ migrated: false });
+			const startBucket = { lastItemId: 'old' };
+			const replacementBucket = { lastItemId: 'old' };
+			workflow.getStaticData.mockReturnValueOnce(startBucket).mockReturnValue(replacementBucket);
+
+			await context.__runPoll(async () => {
+				// A publication installs new node data while this poll awaits.
+				await sleep(0);
+				context.getWorkflowStaticData('node').lastItemId = 'handled-by-old-poll';
+			});
+
+			expect(startBucket.lastItemId).toBe('handled-by-old-poll');
+			expect(replacementBucket.lastItemId).toBe('old');
+		});
+
 		test('migrates on the next poll once resolveCursor reports a row, seeded from what an earlier unmigrated poll mutated', async () => {
 			pollCursorService.resolveCursor.mockResolvedValueOnce({ migrated: false });
 			workflow.getStaticData.mockReturnValue({ lastItemId: 'legacy' });
@@ -1188,6 +1243,7 @@ describe('TriggerExecutionContextFactory', () => {
 				responsePromise,
 				undefined,
 				'response',
+				false,
 			);
 			expect(workflowExecutionService.runWorkflow).not.toHaveBeenCalled();
 		});
@@ -1220,7 +1276,25 @@ describe('TriggerExecutionContextFactory', () => {
 					responsePromise,
 					undefined,
 					callerAwaitsOutcome,
+					false,
 				);
+			},
+		);
+
+		test.each([
+			{ declares: true, pollIsBounded: true },
+			{ declares: false, pollIsBounded: false },
+		])(
+			"passes the poll's bounded declaration to the polled run (declares=$declares)",
+			async ({ declares, pollIsBounded }) => {
+				await context.__runPoll(async () => {
+					if (declares) context.declareBoundedPoll?.();
+					context.getWorkflowStaticData('node').lastItemId = 'a';
+					context.__emit(pollData);
+				});
+				await sleep(0);
+
+				expect(workflowExecutionService.runPolledWorkflow.mock.calls[0]?.[9]).toBe(pollIsBounded);
 			},
 		);
 
@@ -1477,6 +1551,7 @@ describe('TriggerExecutionContextFactory', () => {
 				undefined,
 				undefined,
 				'none',
+				false,
 			);
 		});
 
@@ -1709,6 +1784,7 @@ describe('TriggerExecutionContextFactory', () => {
 				undefined,
 				fence,
 				'none',
+				false,
 			);
 
 			await fencedContext.__runPoll(async () => {
