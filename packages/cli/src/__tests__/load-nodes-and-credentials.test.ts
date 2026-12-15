@@ -157,6 +157,21 @@ describe('LoadNodesAndCredentials', () => {
 			expect(result).toBeUndefined();
 		});
 
+		it('keeps percent-encoded dot segments literal', () => {
+			const result = instance.resolveIcon('package1', `${pathPrefix}/dist/%2e%2e/%2e%2e/icon.svg`);
+			expect(result).toBe(`${dir}/dist/%2e%2e/%2e%2e/icon.svg`);
+		});
+
+		it('resolves the path without the query string', () => {
+			const result = instance.resolveIcon('package1', `${pathPrefix}/dist/x.svg?v=1`);
+			expect(result).toBe(`${dir}/dist/x.svg`);
+		});
+
+		it('resolves the path without the fragment', () => {
+			const result = instance.resolveIcon('package1', `${pathPrefix}/dist/x.svg#v1`);
+			expect(result).toBe(`${dir}/dist/x.svg`);
+		});
+
 		describe('N8N_CUSTOM_EXTENSIONS', () => {
 			it('should return file path if url contains a relative custom file path', () => {
 				const result = instanceCustom.resolveIcon(
@@ -1545,6 +1560,78 @@ describe('LoadNodesAndCredentials', () => {
 			const loader = createLoader('n8n-nodes-base', ['awsAssumeRole']);
 
 			expect(() => instance['assertNoCredentialTypeConflicts'](loader)).not.toThrow();
+		});
+
+		describe('allowed credential type overrides', () => {
+			const BRAVE_PACKAGE = '@brave/n8n-nodes-brave-search';
+
+			beforeEach(() => {
+				instance.loaders['@n8n/n8n-nodes-langchain'] = createLoader('@n8n/n8n-nodes-langchain', [
+					'braveSearchApi',
+				]);
+			});
+
+			it('should accept the Brave Search package although it reuses the built-in braveSearchApi', () => {
+				const loader = createLoader(BRAVE_PACKAGE, ['braveSearchApi']);
+
+				expect(() => instance['assertNoCredentialTypeConflicts'](loader)).not.toThrow();
+			});
+
+			it('should not log a warning for an allowed override', () => {
+				instance['assertNoCredentialTypeConflicts'](
+					createLoader(BRAVE_PACKAGE, ['braveSearchApi']),
+					false,
+				);
+
+				expect(logger.warn).not.toHaveBeenCalled();
+			});
+
+			it('should reject another package that reuses braveSearchApi', () => {
+				const loader = createLoader('community-package', ['braveSearchApi']);
+
+				expect(() => instance['assertNoCredentialTypeConflicts'](loader)).toThrow(
+					'"braveSearchApi" (provided by "@n8n/n8n-nodes-langchain")',
+				);
+			});
+
+			it('should reject the Brave Search package when another package owns braveSearchApi', () => {
+				instance.loaders = {
+					'community-package': createLoader('community-package', ['braveSearchApi']),
+				};
+				const loader = createLoader(BRAVE_PACKAGE, ['braveSearchApi']);
+
+				expect(() => instance['assertNoCredentialTypeConflicts'](loader)).toThrow(
+					'"braveSearchApi" (provided by "community-package")',
+				);
+			});
+
+			it('should reject the Brave Search package when core and another package own braveSearchApi', () => {
+				instance.loaders['community-package'] = createLoader('community-package', [
+					'braveSearchApi',
+				]);
+				const loader = createLoader(BRAVE_PACKAGE, ['braveSearchApi']);
+
+				expect(() => instance['assertNoCredentialTypeConflicts'](loader)).toThrow(
+					'"braveSearchApi" (provided by "community-package")',
+				);
+			});
+
+			it('should still reject the other conflicting credential types of the Brave Search package', () => {
+				const loader = createLoader(BRAVE_PACKAGE, ['braveSearchApi', 'slackApi']);
+
+				const error = (() => {
+					try {
+						instance['assertNoCredentialTypeConflicts'](loader);
+					} catch (e) {
+						return e as Error;
+					}
+					return undefined;
+				})();
+
+				expect(error).toBeInstanceOf(CredentialTypeConflictError);
+				expect(error?.message).toContain('"slackApi"');
+				expect(error?.message).not.toContain('braveSearchApi');
+			});
 		});
 
 		describe('runDirectoryLoader', () => {
