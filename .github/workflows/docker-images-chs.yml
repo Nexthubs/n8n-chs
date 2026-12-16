@@ -2,7 +2,6 @@ name: 'Docker: Build and Push (CHS tags only)'
 
 env:
   NODE_OPTIONS: '--max-old-space-size=8192'
-  NODE_VERSION: '24.18.1'
   # 推 tag 时用 tag 名；手动 workflow_dispatch 时用输入的 release_tag
   CHS_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
 
@@ -13,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Docker / GitHub Release 标签（须含 chs，例如 1.114.0-chs.1）'
+        description: 'Docker 镜像标签（须含 chs，例如 3.5.8-chs.1）'
         required: true
         type: string
       source_ref:
@@ -24,7 +23,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   build-and-push-docker:
@@ -61,6 +59,16 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.source_ref != '' && inputs.source_ref || github.sha) || github.ref }}
 
+      # The bake file pins the Node version the app builds with. Read it from
+      # there so upstream version bumps flow into this workflow.
+      - name: Read Node version from bake file
+        id: node
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^variable "NODE_VERSION" \{ default = "([^"]+)" \}$/\1/p' docker/docker-bake.hcl)
+          test -n "${version}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -69,7 +77,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version: ${{ steps.node.outputs.version }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -85,46 +93,8 @@ jobs:
       - name: Build n8n for Docker
         run: pnpm build:n8n
 
-      - name: Set build context
-        id: context
-        env:
-          REF_NAME: ${{ env.CHS_RELEASE_TAG }}
-        run: |
-          {
-            echo "release_type=custom"
-            echo "n8n_version=${REF_NAME}"
-            echo "push_enabled=true"
-          } >> "${GITHUB_OUTPUT}"
-
-      - name: Determine Docker tags
-        id: determine-tags
-        env:
-          REF_NAME: ${{ env.CHS_RELEASE_TAG }}
-        run: |
-          OWNER_LC="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          GHCR_N8N="ghcr.io/${OWNER_LC}/n8n"
-          GHCR_RUNNERS="ghcr.io/${OWNER_LC}/runners"
-          DOCKER_N8N="${{ secrets.DOCKER_USERNAME }}/n8n"
-          DOCKER_RUNNERS="${{ secrets.DOCKER_USERNAME }}/runners"
-          PLATFORM="${{ matrix.platform }}"
-
-          # n8n / runners / distroless tags (single redirect for shellcheck SC2129)
-          {
-            echo "n8n_tags=${GHCR_N8N}:${REF_NAME}-${PLATFORM},${DOCKER_N8N}:${REF_NAME}-${PLATFORM},${GHCR_N8N}:latest-${PLATFORM},${DOCKER_N8N}:latest-${PLATFORM}"
-            echo "n8n_primary_tag=${GHCR_N8N}:${REF_NAME}"
-            echo "runners_tags=${GHCR_RUNNERS}:${REF_NAME}-${PLATFORM},${DOCKER_RUNNERS}:${REF_NAME}-${PLATFORM},${GHCR_RUNNERS}:latest-${PLATFORM},${DOCKER_RUNNERS}:latest-${PLATFORM}"
-            echo "runners_distroless_tags=${GHCR_RUNNERS}:${REF_NAME}-distroless-${PLATFORM},${DOCKER_RUNNERS}:${REF_NAME}-distroless-${PLATFORM},${GHCR_RUNNERS}:latest-distroless-${PLATFORM},${DOCKER_RUNNERS}:latest-distroless-${PLATFORM}"
-          } >> "${GITHUB_OUTPUT}"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Login to DockerHub
         uses: docker/login-action@v3
@@ -135,42 +105,14 @@ jobs:
       - name: Build and push n8n image
         uses: docker/bake-action@v6
         env:
-          N8N_VERSION: ${{ steps.context.outputs.n8n_version }}
+          N8N_VERSION: ${{ env.CHS_RELEASE_TAG }}
           N8N_RELEASE_TYPE: custom
           PLATFORMS: ${{ matrix.docker_platform }}
-          N8N_TAGS: ${{ steps.determine-tags.outputs.n8n_tags }}
+          N8N_TAGS: ${{ secrets.DOCKER_USERNAME }}/n8n:${{ env.CHS_RELEASE_TAG }}-${{ matrix.platform }},${{ secrets.DOCKER_USERNAME }}/n8n:latest-${{ matrix.platform }}
         with:
           source: .
           files: ./docker/docker-bake.hcl
           targets: n8n
-          provenance: false
-          push: true
-
-      - name: Build and push runners image (Alpine)
-        uses: docker/bake-action@v6
-        env:
-          N8N_VERSION: ${{ steps.context.outputs.n8n_version }}
-          N8N_RELEASE_TYPE: custom
-          PLATFORMS: ${{ matrix.docker_platform }}
-          RUNNERS_TAGS: ${{ steps.determine-tags.outputs.runners_tags }}
-        with:
-          source: .
-          files: ./docker/docker-bake.hcl
-          targets: runners
-          provenance: false
-          push: true
-
-      - name: Build and push runners image (distroless)
-        uses: docker/bake-action@v6
-        env:
-          N8N_VERSION: ${{ steps.context.outputs.n8n_version }}
-          N8N_RELEASE_TYPE: custom
-          PLATFORMS: ${{ matrix.docker_platform }}
-          RUNNERS_DISTROLESS_TAGS: ${{ steps.determine-tags.outputs.runners_distroless_tags }}
-        with:
-          source: .
-          files: ./docker/docker-bake.hcl
-          targets: runners-distroless
           provenance: false
           push: true
 
@@ -182,61 +124,18 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Login to DockerHub
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Create GHCR multi-arch manifests
-        env:
-          REF_NAME: ${{ env.CHS_RELEASE_TAG }}
-        run: |
-          OWNER_LC="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          GHCR_N8N="ghcr.io/${OWNER_LC}/n8n"
-          GHCR_RUNNERS="ghcr.io/${OWNER_LC}/runners"
-
-          docker buildx imagetools create \
-            --tag "${GHCR_N8N}:${REF_NAME}" \
-            "${GHCR_N8N}:${REF_NAME}-amd64" \
-            "${GHCR_N8N}:${REF_NAME}-arm64"
-          docker buildx imagetools create \
-            --tag "${GHCR_N8N}:latest" \
-            "${GHCR_N8N}:latest-amd64" \
-            "${GHCR_N8N}:latest-arm64"
-
-          docker buildx imagetools create \
-            --tag "${GHCR_RUNNERS}:${REF_NAME}" \
-            "${GHCR_RUNNERS}:${REF_NAME}-amd64" \
-            "${GHCR_RUNNERS}:${REF_NAME}-arm64"
-          docker buildx imagetools create \
-            --tag "${GHCR_RUNNERS}:latest" \
-            "${GHCR_RUNNERS}:latest-amd64" \
-            "${GHCR_RUNNERS}:latest-arm64"
-
-          docker buildx imagetools create \
-            --tag "${GHCR_RUNNERS}:${REF_NAME}-distroless" \
-            "${GHCR_RUNNERS}:${REF_NAME}-distroless-amd64" \
-            "${GHCR_RUNNERS}:${REF_NAME}-distroless-arm64"
-          docker buildx imagetools create \
-            --tag "${GHCR_RUNNERS}:latest-distroless" \
-            "${GHCR_RUNNERS}:latest-distroless-amd64" \
-            "${GHCR_RUNNERS}:latest-distroless-arm64"
-
       - name: Create DockerHub multi-arch manifests
         env:
           REF_NAME: ${{ env.CHS_RELEASE_TAG }}
+          DH_N8N: ${{ secrets.DOCKER_USERNAME }}/n8n
         run: |
-          DH_N8N="${{ secrets.DOCKER_USERNAME }}/n8n"
-          DH_RUNNERS="${{ secrets.DOCKER_USERNAME }}/runners"
-
+          set -euo pipefail
           docker buildx imagetools create \
             --tag "${DH_N8N}:${REF_NAME}" \
             "${DH_N8N}:${REF_NAME}-amd64" \
@@ -245,67 +144,3 @@ jobs:
             --tag "${DH_N8N}:latest" \
             "${DH_N8N}:latest-amd64" \
             "${DH_N8N}:latest-arm64"
-
-          docker buildx imagetools create \
-            --tag "${DH_RUNNERS}:${REF_NAME}" \
-            "${DH_RUNNERS}:${REF_NAME}-amd64" \
-            "${DH_RUNNERS}:${REF_NAME}-arm64"
-          docker buildx imagetools create \
-            --tag "${DH_RUNNERS}:latest" \
-            "${DH_RUNNERS}:latest-amd64" \
-            "${DH_RUNNERS}:latest-arm64"
-
-          docker buildx imagetools create \
-            --tag "${DH_RUNNERS}:${REF_NAME}-distroless" \
-            "${DH_RUNNERS}:${REF_NAME}-distroless-amd64" \
-            "${DH_RUNNERS}:${REF_NAME}-distroless-arm64"
-          docker buildx imagetools create \
-            --tag "${DH_RUNNERS}:latest-distroless" \
-            "${DH_RUNNERS}:latest-distroless-amd64" \
-            "${DH_RUNNERS}:latest-distroless-arm64"
-
-  publish_github_release:
-    name: Publish GitHub Release
-    needs: create_multi_arch_manifest
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Create or skip GitHub Release for tag
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ env.CHS_RELEASE_TAG }}
-          REPO: ${{ github.repository }}
-          OWNER_LC: ${{ github.repository_owner }}
-          DOCKER_USER: ${{ secrets.DOCKER_USERNAME }}
-        run: |
-          set -euo pipefail
-          OWNER_LOWER="$(printf '%s' "${OWNER_LC}" | tr '[:upper:]' '[:lower:]')"
-          NOTES_FILE="$(mktemp)"
-          trap 'rm -f "${NOTES_FILE}"' EXIT
-          {
-            echo 'CHS Docker images for this tag (multi-arch manifest lists):'
-            echo
-            echo '### GHCR'
-            echo "- \`ghcr.io/${OWNER_LOWER}/n8n:${TAG}\`"
-            echo "- \`ghcr.io/${OWNER_LOWER}/runners:${TAG}\`"
-            echo "- \`ghcr.io/${OWNER_LOWER}/runners:${TAG}-distroless\`"
-            echo
-            echo '### Docker Hub'
-            echo "- \`${DOCKER_USER}/n8n:${TAG}\`"
-            echo "- \`${DOCKER_USER}/runners:${TAG}\`"
-            echo "- \`${DOCKER_USER}/runners:${TAG}-distroless\`"
-          } > "${NOTES_FILE}"
-
-          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists on ${REPO}, skipping create."
-            exit 0
-          fi
-
-          BODY="$(cat "${NOTES_FILE}")"
-          jq -n \
-            --arg tag "${TAG}" \
-            --arg name "${TAG}" \
-            --arg body "${BODY}" \
-            '{tag_name: $tag, name: $name, body: $body, generate_release_notes: true, draft: false, prerelease: false}' \
-            | gh api --method POST "repos/${REPO}/releases" --input -
