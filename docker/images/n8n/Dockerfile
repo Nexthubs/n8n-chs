@@ -1,15 +1,16 @@
 # check=skip=InvalidDefaultArgInFrom
 ARG N8N_VERSION=snapshot
 
+# FROM lines only see args declared before the first FROM, so this stays global.
+# Statically linked, so it runs on the runtime base regardless of its libc.
+ARG FFMPEG_IMAGE=mwader/static-ffmpeg:8.1.2
+
 # The digests pin patched Node for amd64 and arm64. Change each tag and digest together.
 ARG BUILDER_IMAGE=n8nio/node-patched:26.13.0-6484e2d8092f46c7ce7a4fbd97847ba3cb539e72-dev@sha256:2bb25015cc92814809410aaab21ad5696a901a2f58c9bce6ed5faeafe4fd5f15
 ARG RUNTIME_IMAGE=n8nio/node-patched:26.13.0-6484e2d8092f46c7ce7a4fbd97847ba3cb539e72@sha256:c1ae64f56f1e54ef84bcd9e6205a8d167a929ae1e0f057bc6b8949ccdaa2212c
 ARG ENABLE_POINTER_COMPRESSION=false
 
 FROM ${BUILDER_IMAGE} AS node-source
-
-# Statically linked, so it runs on the runtime base regardless of its libc.
-ARG FFMPEG_IMAGE=mwader/static-ffmpeg:8.1.2
 
 # The runtime base has no compiler, so this stage supplies one.
 FROM node-source AS toolchain
